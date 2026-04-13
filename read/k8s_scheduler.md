@@ -576,7 +576,156 @@ graph LR
 
 #### 1. 调度流程
 - **Q:** 描述一个 Pod 从创建到运行的完整调度流程。
-- **A:** Pod 创建 → API Server → Informer 通知 → SchedulingQueue (activeQ) → Pop → PreFilter → Filter (并行过节点) → PostFilter (失败时抢占) → PreScore → Score (并行评分) → 选择最高分节点 → Reserve (预留) → Permit (准入) → assume (缓存假定) → [异步] PreBind → Bind (API Server) → PostBind → kubelet Watch 到绑定 → 拉镜像 → 创建容器 → 运行
+- **A:** 可以按**控制面**和**数据面/节点侧**两段来记。控制面负责“看见 Pod、选节点、写回绑定结果”，数据面负责“在目标节点真正把 Pod 跑起来”。完整链路是：Pod 创建 → API Server 准入并写入 etcd → scheduler informer 监听到未调度 Pod → activeQ 入队 → Pop → PreFilter → Filter → PostFilter(必要时抢占) → Score → 选出节点 → AssumePod → Reserve / Permit → [异步] PreBind → Bind(回写 API Server 的 `spec.nodeName`)；之后目标节点 kubelet watch 到已绑定 Pod，执行 SyncPod，完成卷挂载、sandbox 创建、网络配置、镜像拉取、容器创建与启动，最后上报 PodStatus，Pod 进入 Running。
+
+```mermaid
+flowchart TD
+    subgraph CP[Control Plane]
+        direction TB
+
+        subgraph API[API Server]
+            A1[Receive Pod creation request]
+            A2[Admission and validation]
+            A3[Persist to etcd\nPod: Pending]
+            A4[Update spec.nodeName]
+            A5[Update PodStatus / PodScheduled]
+        end
+
+        subgraph SCHED[kube-scheduler]
+            S1[Informer watches unscheduled Pods]
+            S2[Enqueue into SchedulingQueue activeQ]
+            S3[Pop Pod from queue]
+            S4[UpdateSnapshot]
+            S5[PreFilter]
+            S6[Filter]
+            S7[PostFilter / Preemption]
+            S8[Score]
+            S9[Select target node]
+            S10[AssumePod]
+            S11[Reserve]
+            S12[Permit]
+            S13[PreBind]
+            S14[Bind]
+        end
+    end
+
+    subgraph DP[Data Plane / Node Side]
+        direction TB
+
+        subgraph KLET[kubelet]
+            K1[Watch bound Pod]
+            K2[SyncPod]
+            K3[Prepare cgroups / volumes / secrets / configmaps]
+            K4[Report PodStatus]
+        end
+
+        subgraph RT[CRI + CNI]
+            R1[RunPodSandbox]
+            R2[Configure Pod networking]
+            R3[Pull images]
+            R4[CreateContainer]
+            R5[StartContainer]
+        end
+    end
+
+    A1 --> A2 --> A3
+    A3 --> S1 --> S2 --> S3 --> S4 --> S5 --> S6
+    S6 --> D1{Any feasible nodes?}
+    D1 -- No --> S7
+    S7 --> D2{Retry possible after preemption?}
+    D2 -- Yes --> S2
+    D2 -- No --> U1[Move to unschedulable / backoff queue]
+    D1 -- Yes --> S8 --> S9 --> S10 --> S11 --> S12
+    S12 --> D3{Permit approved?}
+    D3 -- No --> U2[Unreserve / ForgetPod / requeue]
+    U2 --> S2
+    D3 -- Yes --> S13 --> S14 --> A4 --> A5
+    A5 --> K1 --> K2 --> K3 --> R1 --> R2 --> R3 --> R4 --> R5 --> K4 --> P1[Pod Running]
+
+    style CP fill:#eef7ff,stroke:#4a90e2,color:#1f3b57
+    style DP fill:#eefaf1,stroke:#34a853,color:#1f4d2f
+    style API fill:#f8fbff,stroke:#4a90e2,color:#1f3b57
+    style SCHED fill:#fff7e8,stroke:#f5a623,color:#6b4b16
+    style KLET fill:#f8fff8,stroke:#34a853,color:#1f4d2f
+    style RT fill:#fffaf2,stroke:#f2994a,color:#6a4213
+    style P1 fill:#e8f7e8,stroke:#34a853,color:#1f4d2f
+    style U1 fill:#fdecec,stroke:#d93025,color:#8a1c1c
+    style U2 fill:#fdecec,stroke:#d93025,color:#8a1c1c
+```
+
+补一句最容易答错的点：**调度完成**发生在控制面的 `Bind` 结束时，**Pod 真正运行**发生在数据面的 `kubelet + CRI/CNI` 把 sandbox 和业务容器启动起来之后。
+
+再补一张更容易回答“谁在什么阶段负责什么事”的职责边界图：
+
+```mermaid
+flowchart LR
+    subgraph CMPTS[Pod Lifecycle Responsibility Boundaries]
+        direction LR
+        P0[Workload / Pod intent submitted]
+        P1[Pod object created]
+        P2[Pod selected for scheduling]
+        P3[Pod bound to a node]
+        P4[Pod sandbox and containers started]
+        P5[Pod Running / Ready]
+    end
+
+    P0 --> P1 --> P2 --> P3 --> P4 --> P5
+
+    subgraph APIS[API Server]
+        direction TB
+        A1[Accept requests]
+        A2[Admission / validation]
+        A3[Persist objects in etcd]
+        A4[Expose watch / list stream]
+        A5[Store binding and status updates]
+    end
+
+    subgraph CM[kube-controller-manager]
+        direction TB
+        C1[Create Pods from Deployment / Job / StatefulSet]
+        C2[Maintain desired replicas and owner relationships]
+        C3[Update node-related conditions and taints via controllers]
+        C4[Coordinate attach / detach and other controller-side reconciliation]
+    end
+
+    subgraph SCH[kube-scheduler]
+        direction TB
+        S1[Watch unscheduled Pods]
+        S2[Queue + PreFilter / Filter / Score]
+        S3[Assume / Reserve / Permit / PreBind]
+        S4[Bind Pod to Node]
+    end
+
+    subgraph KLT[kubelet]
+        direction TB
+        K1[Watch Pods assigned to this node]
+        K2[SyncPod]
+        K3[Mount volumes / prepare cgroups / invoke CRI and CNI]
+        K4[Report PodStatus]
+    end
+
+    P0 -. controller creates Pod for higher-level workload .-> C1
+    C1 --> P1
+
+    P0 --> A1 --> A2 --> A3 --> P1
+    A4 --> S1
+    P1 --> S1 --> S2 --> S3 --> S4 --> A5 --> P3
+
+    P3 --> K1 --> K2 --> K3 --> K4 --> A5 --> P4 --> P5
+
+    C2 -. indirect lifecycle influence .-> P1
+    C3 -. affects schedulability .-> S2
+    C4 -. affects bind / startup readiness .-> K3
+
+    style CMPTS fill:#ffffff,stroke:#c9d1d9,color:#1f2937
+    style APIS fill:#eef7ff,stroke:#4a90e2,color:#1f3b57
+    style CM fill:#fff4e8,stroke:#f2994a,color:#6a4213
+    style SCH fill:#fff7e8,stroke:#f5a623,color:#6b4b16
+    style KLT fill:#eefaf1,stroke:#34a853,color:#1f4d2f
+    style P5 fill:#e8f7e8,stroke:#34a853,color:#1f4d2f
+```
+
+这张图想表达的核心是：`API Server` 是统一状态入口和存储中枢，`scheduler` 只负责“选节点并绑定”，`kubelet` 负责“在节点上真正把 Pod 跑起来”，而 `kube-controller-manager` 更多是在创建 Pod 和维护外围条件上**间接影响**这条主链路。
 
 #### 2. 调度框架
 - **Q:** Scheduling Framework 的设计思想是什么？相比 Extender 有何优势？
